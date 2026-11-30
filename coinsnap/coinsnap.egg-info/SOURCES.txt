@@ -1,0 +1,15 @@
+LICENSE
+MANIFEST.in
+README.rst
+pyproject.toml
+setup.cfg
+setup.py
+coinsnap.egg-info/PKG-INFO
+coinsnap.egg-info/SOURCES.txt
+coinsnap.egg-info/dependency_links.txt
+coinsnap.egg-info/entry_points.txt
+coinsnap.egg-info/top_level.txt
+coinsnap/locale/de/LC_MESSAGES/django.po
+coinsnap/locale/de_Informal/LC_MESSAGES/django.po
+tests/test_main.py
+tests/test_webhook.py

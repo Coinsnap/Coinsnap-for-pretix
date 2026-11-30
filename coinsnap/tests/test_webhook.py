@@ -598,3 +598,189 @@ def test_invoice_request_without_address_or_positions(shop, api):
     assert sent["orderId"] == m["orderId"] == "DUMMY-ABCDE" and m["orderNumber"] == "ABCDE"
     assert "customerName" not in m and "buyerAddress1" not in m and "lineItems" not in m
     assert m["itemDesc"] == "dummy"
+
+
+# --- Webhook registration against the answers of the real API ----------------------------------------------------
+
+class FakeWebhookApi:
+    """The webhook endpoints of app.coinsnap.io: one answer for the list, one for the creation."""
+
+    def __init__(self, listed, created=(200, {"id": "wh-new"})):
+        self.listed, self.created = listed, created
+        self.requests = []
+
+    @staticmethod
+    def _answer(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        return response
+
+    def get(self, url, headers=None, timeout=None, **kwargs):
+        self.requests.append(("GET", url))
+        return self._answer(*self.listed)
+
+    def post(self, url, json=None, headers=None, timeout=None, **kwargs):
+        self.requests.append(("POST", url))
+        return self._answer(*self.created)
+
+    def creations(self):
+        return [url for method, url in self.requests if method == "POST" and url.endswith("/webhooks")]
+
+
+def register_on_new_store(monkeypatch, listed, created=(200, {"id": "wh-new"})):
+    fake = FakeWebhookApi(listed, created)
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    event = make_event("newstore", STORE_A, None)
+    with scope(organizer=event.organizer):
+        return CoinsnapPayment(event).register_coinsnap_webhook(), fake
+
+
+@pytest.mark.django_db
+def test_new_store_without_webhooks_gets_its_webhook(db, monkeypatch):
+    # The real API answers the webhook list of a store without webhooks with 400, not with an empty list.
+    registered, fake = register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}))
+    assert registered is True
+    assert len(fake.creations()) == 1
+    stored = store_webhooks.get(STORE_A)
+    assert stored.get("webhook_id") == "wh-new" and len(stored.get("secret") or "") == 32
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("listed", [
+    (400, {"message": "Store ID is required."}),
+    (400, "Bad Request"),
+    (401, {"message": "Unauthorized"}),
+    (403, {"message": "Forbidden"}),
+    (429, {"message": "Too many requests"}),
+    (500, {"error": "An error occurred while trying to get webhooks."}),
+])
+def test_other_webhook_list_errors_register_nothing(db, monkeypatch, listed):
+    registered, fake = register_on_new_store(monkeypatch, listed)
+    assert registered is False
+    assert fake.creations() == []
+    assert store_webhooks.get(STORE_A) == {}
+
+
+# --- The API's reason for a refusal is logged; the buyer's text stays the same -----------------------------------
+
+@pytest.mark.django_db
+def test_refused_webhook_logs_status_and_reason(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    limit = "This store has reached its webhook limit. Please contact support to raise it."
+    registered, _ = register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (403, {"message": limit}))
+    assert registered is False
+    assert f"webhook could not be registered (status 403: {limit})" in caplog.text
+    assert API_KEY not in caplog.text and STORE_A not in caplog.text
+
+
+@pytest.mark.django_db
+def test_failed_webhook_check_logs_status_and_reason(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    register_on_new_store(monkeypatch, (429, {"message": "Too many requests, please try again later."}))
+    assert "(status 429: Too many requests, please try again later.)" in caplog.text
+
+
+@pytest.mark.django_db
+def test_logged_reason_is_one_short_line_of_text(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    message = "<b>Webhook URL</b>\nmust be a valid HTTPS URL " + "x" * 500
+    register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (400, {"message": message}))
+    assert "(status 400: Webhook URL must be a valid HTTPS URL x" in caplog.text
+    assert "<b>" not in caplog.text and "x" * 180 not in caplog.text
+
+
+@pytest.mark.django_db
+def test_refusal_without_a_message_logs_the_status_only(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (500, "<html>Internal Server Error</html>"))
+    assert "webhook could not be registered (status 500)" in caplog.text
+
+
+@pytest.mark.django_db
+def test_refused_invoice_logs_the_reason_and_keeps_the_buyer_text(shop, monkeypatch, caplog):
+    from pretix.base.payment import PaymentException
+
+    event, payment = shop
+    caplog.set_level(logging.DEBUG)
+    fake = FakeWebhookApi((200, []), (403, {"message": "Top up your prepaid balance to accept new payments."}))
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer), pytest.raises(PaymentException) as refused:
+        CoinsnapPayment(event).create_coinsnap_invoice(Decimal("13.37"), "EUR", "https://example.com/back", "DUMMY-ABCDE")
+    assert str(refused.value) == "The payment could not be started. Please try again later."
+    assert "invoice creation failed for order DUMMY-ABCDE (status 403: Top up your prepaid balance to accept new payments.)" in caplog.text
+    assert API_KEY not in caplog.text
+
+
+# --- No payment without a connected webhook -----------------------------------------------------------------------
+
+def start_payment(event, payment):
+    with scope(organizer=event.organizer):
+        return CoinsnapPayment(event).execute_payment(RequestFactory().get("/"), payment)
+
+
+@pytest.mark.django_db
+def test_no_payment_when_the_webhook_cannot_be_connected(db, monkeypatch, caplog):
+    from pretix.base.payment import PaymentException
+
+    caplog.set_level(logging.DEBUG)
+    event = make_event("nohook", STORE_A, None)
+    payment = make_payment(event, "ABCDE", {})
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (403, {"message": "This store has reached its webhook limit."}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with pytest.raises(PaymentException) as refused:
+        start_payment(event, payment)
+    assert str(refused.value) == "The payment could not be started. Please try again later."
+    assert not [url for method, url in fake.requests if url.endswith("/invoices")]
+    assert "payment for order NOHOOK-ABCDE not started: the webhook is not connected" in caplog.text
+
+
+@pytest.mark.django_db
+def test_payment_connects_the_webhook_first_when_none_is_stored(db, monkeypatch):
+    event = make_event("firsthook", STORE_A, None)
+    payment = make_payment(event, "ABCDE", {})
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (200, {"id": "x1", "checkoutLink": "https://pay.example/x1"}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    assert start_payment(event, payment) == "https://pay.example/x1"
+    assert [url.rsplit("/", 1)[1] for method, url in fake.requests if method == "POST"] == ["webhooks", "invoices"]
+    assert store_webhooks.get(STORE_A).get("secret")
+
+
+@pytest.mark.django_db
+def test_payment_with_a_stored_webhook_asks_nothing_about_webhooks(shop, monkeypatch):
+    # A site connected before this version: the stored webhook is enough, no extra API call per payment.
+    event, payment = shop
+    fake = FakeWebhookApi((500, {}), (200, {"id": "x2", "checkoutLink": "https://pay.example/x2"}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    assert start_payment(event, payment) == "https://pay.example/x2"
+    assert [(method, url.rsplit("/", 1)[1]) for method, url in fake.requests] == [("POST", "invoices")]
+
+
+@pytest.mark.django_db
+def test_a_webhook_the_api_no_longer_has_does_not_count_as_connected(db, monkeypatch):
+    event = make_event("stale", STORE_A, SECRET_A)
+    # The stored webhook is gone at the API (400 for its id, empty list) and a new one is refused.
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (403, {"message": "This store has reached its webhook limit."}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer):
+        provider = CoinsnapPayment(event)
+        assert provider.webhook_connected() is True
+        assert provider.register_coinsnap_webhook() is False
+        assert provider.webhook_connected() is False
+
+
+@pytest.mark.django_db
+def test_an_outage_keeps_the_stored_webhook(db, monkeypatch):
+    event = make_event("outage", STORE_A, SECRET_A)
+    fake = FakeWebhookApi((500, {}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer):
+        provider = CoinsnapPayment(event)
+        assert provider.register_coinsnap_webhook() is False
+        assert provider.webhook_connected() is True

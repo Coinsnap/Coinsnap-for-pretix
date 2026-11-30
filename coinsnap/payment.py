@@ -2,6 +2,7 @@ from django.utils.translation import gettext_lazy as _
 from django.http import HttpRequest
 from django import forms
 from django.template.loader import get_template
+from django.utils.html import strip_tags
 import requests
 import json
 import logging
@@ -140,6 +141,33 @@ def invoice_metadata(order, payment):
     return meta
 
 
+def _no_webhooks_yet(response):
+    """Coinsnap answers a store without webhooks with 400 {"message": "No webhooks found."}: an empty list, not an error."""
+    if response.status_code != 400:
+        return False
+    try:
+        answer = response.json()
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and answer.get("message") == "No webhooks found."
+
+
+def _refusal(error):
+    """For the log: the HTTP status and the API's own reason, e.g. "status 403: This store has reached its webhook limit".
+
+    One line of plain text, at most 200 characters; never a key, a secret or a request body."""
+    response = getattr(error, "response", None)
+    if response is None:
+        return "status None"
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = None
+    reason = answer.get("message") if isinstance(answer, dict) else None
+    reason = " ".join(strip_tags(reason).split())[:200] if isinstance(reason, str) else ""
+    return f"status {response.status_code}" + (f": {reason}" if reason else "")
+
+
 class CoinsnapPayment(BasePaymentProvider):
     identifier = "coinsnap"
     verbose_name = _("Bitcoin-Lightning payment")
@@ -210,8 +238,7 @@ class CoinsnapPayment(BasePaymentProvider):
             response.raise_for_status()
             data = response.json()
         except (requests.exceptions.RequestException, ValueError) as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            logger.error(f"Coinsnap: invoice creation failed for order {orderID} (status {status})")
+            logger.error(f"Coinsnap: invoice creation failed for order {orderID} ({_refusal(e)})")
             raise PaymentException(_("The payment could not be started. Please try again later."))
         if not data.get("id") or not data.get("checkoutLink"):
             logger.error(f"Coinsnap: invoice creation for order {orderID} returned no invoice")
@@ -251,6 +278,11 @@ class CoinsnapPayment(BasePaymentProvider):
         # From the configured site URL, never from the request's Host header.
         return build_global_uri("plugins:coinsnap:coinsnap_webhook")
 
+    def webhook_connected(self):
+        """True when this store's webhook and its secret are stored. Stored state only, no API call."""
+        stored = store_webhooks.get(self.settings.get("store_id"))
+        return bool(stored.get("webhook_id") and stored.get("secret"))
+
     def register_coinsnap_webhook(self):
         """Makes sure this event's store has our webhook and we hold its secret (one per store, shared by its events)."""
         store_id, api_key = self.settings.get("store_id"), self.settings.get("api_key")
@@ -259,6 +291,7 @@ class CoinsnapPayment(BasePaymentProvider):
         headers = {"x-api-key": api_key, "Content-Type": "application/json"}
         base = f"{self.BASE_API_URL}/{store_id}/webhooks"
         url = self.webhook_url()
+        gone = False
         try:
             stored = store_webhooks.get(store_id)
             webhook_id = stored.get("webhook_id")
@@ -269,13 +302,15 @@ class CoinsnapPayment(BasePaymentProvider):
                 if response.status_code not in (400, 404):
                     # An outage is not a missing webhook; replacing it now would break a working secret.
                     return False
+                gone = True
 
             # Webhooks of ours whose secret we no longer hold (older versions kept one secret for all stores).
             existing = requests.get(base, headers=headers, timeout=15)
-            existing.raise_for_status()
-            for hook in existing.json() or []:
-                if hook.get("url") == url and hook.get("id"):
-                    requests.delete(f"{base}/{hook['id']}", headers=headers, timeout=15)
+            if not _no_webhooks_yet(existing):
+                existing.raise_for_status()
+                for hook in existing.json() or []:
+                    if hook.get("url") == url and hook.get("id"):
+                        requests.delete(f"{base}/{hook['id']}", headers=headers, timeout=15)
 
             secret = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
             response = requests.post(
@@ -289,8 +324,10 @@ class CoinsnapPayment(BasePaymentProvider):
             logger.info("Coinsnap: webhook registered")
             return True
         except (requests.exceptions.RequestException, ValueError) as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            logger.error(f"Coinsnap: webhook could not be registered (status {status})")
+            logger.error(f"Coinsnap: webhook could not be registered ({_refusal(e)})")
+            if gone:
+                # The API no longer has the stored webhook, so its record must not count as connected.
+                store_webhooks.forget(store_id)
             return False
 
     def execute_payment(self, request: HttpRequest, payment: OrderPayment):
@@ -306,6 +343,12 @@ class CoinsnapPayment(BasePaymentProvider):
             "presale:event.order",
             kwargs={"order": payment.order.code, "secret": payment.order.secret},
         )
+
+        # Without the webhook pretix is never told about the payment, so no invoice is created. A stored webhook is
+        # enough (no API call); with none stored, one attempt is made to connect it.
+        if not self.webhook_connected() and not self.register_coinsnap_webhook():
+            logger.error(f"Coinsnap: payment for order {payment.order.full_code} not started: the webhook is not connected")
+            raise PaymentException(_("The payment could not be started. Please try again later."))
 
         store_webhooks.upgraded_at()
         try:

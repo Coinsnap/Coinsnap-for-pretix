@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: When Coinsnap refuses a webhook registration or an invoice, the log line now says why (HTTP status and the API's own reason), for example that the webhook URL is not reachable or the store's webhook limit is reached.
 - Fix: A Coinsnap store without any webhook can be connected. The API answers such a store's webhook list with an error (400 "No webhooks found."), which the plugin took for an outage, so the webhook was never registered and paid orders stayed unpaid in pretix.
 - Feature: Coinsnap invoices carry the order code, event, tickets (with attendees), fees, the invoice address and the buyer email, so the merchant sees in Coinsnap what was paid and by whom.
 

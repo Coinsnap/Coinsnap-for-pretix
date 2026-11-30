@@ -661,3 +661,53 @@ def test_other_webhook_list_errors_register_nothing(db, monkeypatch, listed):
     assert registered is False
     assert fake.creations() == []
     assert store_webhooks.get(STORE_A) == {}
+
+
+# --- The API's reason for a refusal is logged; the buyer's text stays the same -----------------------------------
+
+@pytest.mark.django_db
+def test_refused_webhook_logs_status_and_reason(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    limit = "This store has reached its webhook limit. Please contact support to raise it."
+    registered, _ = register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (403, {"message": limit}))
+    assert registered is False
+    assert f"webhook could not be registered (status 403: {limit})" in caplog.text
+    assert API_KEY not in caplog.text and STORE_A not in caplog.text
+
+
+@pytest.mark.django_db
+def test_failed_webhook_check_logs_status_and_reason(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    register_on_new_store(monkeypatch, (429, {"message": "Too many requests, please try again later."}))
+    assert "(status 429: Too many requests, please try again later.)" in caplog.text
+
+
+@pytest.mark.django_db
+def test_logged_reason_is_one_short_line_of_text(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    message = "<b>Webhook URL</b>\nmust be a valid HTTPS URL " + "x" * 500
+    register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (400, {"message": message}))
+    assert "(status 400: Webhook URL must be a valid HTTPS URL x" in caplog.text
+    assert "<b>" not in caplog.text and "x" * 180 not in caplog.text
+
+
+@pytest.mark.django_db
+def test_refusal_without_a_message_logs_the_status_only(db, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}), (500, "<html>Internal Server Error</html>"))
+    assert "webhook could not be registered (status 500)" in caplog.text
+
+
+@pytest.mark.django_db
+def test_refused_invoice_logs_the_reason_and_keeps_the_buyer_text(shop, monkeypatch, caplog):
+    from pretix.base.payment import PaymentException
+
+    event, payment = shop
+    caplog.set_level(logging.DEBUG)
+    fake = FakeWebhookApi((200, []), (403, {"message": "Top up your prepaid balance to accept new payments."}))
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer), pytest.raises(PaymentException) as refused:
+        CoinsnapPayment(event).create_coinsnap_invoice(Decimal("13.37"), "EUR", "https://example.com/back", "DUMMY-ABCDE")
+    assert str(refused.value) == "The payment could not be started. Please try again later."
+    assert "invoice creation failed for order DUMMY-ABCDE (status 403: Top up your prepaid balance to accept new payments.)" in caplog.text
+    assert API_KEY not in caplog.text

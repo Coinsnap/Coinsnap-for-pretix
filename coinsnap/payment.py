@@ -2,6 +2,7 @@ from django.utils.translation import gettext_lazy as _
 from django.http import HttpRequest
 from django import forms
 from django.template.loader import get_template
+from django.utils.html import strip_tags
 import requests
 import json
 import logging
@@ -151,6 +152,22 @@ def _no_webhooks_yet(response):
     return isinstance(answer, dict) and answer.get("message") == "No webhooks found."
 
 
+def _refusal(error):
+    """For the log: the HTTP status and the API's own reason, e.g. "status 403: This store has reached its webhook limit".
+
+    One line of plain text, at most 200 characters; never a key, a secret or a request body."""
+    response = getattr(error, "response", None)
+    if response is None:
+        return "status None"
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = None
+    reason = answer.get("message") if isinstance(answer, dict) else None
+    reason = " ".join(strip_tags(reason).split())[:200] if isinstance(reason, str) else ""
+    return f"status {response.status_code}" + (f": {reason}" if reason else "")
+
+
 class CoinsnapPayment(BasePaymentProvider):
     identifier = "coinsnap"
     verbose_name = _("Bitcoin-Lightning payment")
@@ -221,8 +238,7 @@ class CoinsnapPayment(BasePaymentProvider):
             response.raise_for_status()
             data = response.json()
         except (requests.exceptions.RequestException, ValueError) as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            logger.error(f"Coinsnap: invoice creation failed for order {orderID} (status {status})")
+            logger.error(f"Coinsnap: invoice creation failed for order {orderID} ({_refusal(e)})")
             raise PaymentException(_("The payment could not be started. Please try again later."))
         if not data.get("id") or not data.get("checkoutLink"):
             logger.error(f"Coinsnap: invoice creation for order {orderID} returned no invoice")
@@ -301,8 +317,7 @@ class CoinsnapPayment(BasePaymentProvider):
             logger.info("Coinsnap: webhook registered")
             return True
         except (requests.exceptions.RequestException, ValueError) as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            logger.error(f"Coinsnap: webhook could not be registered (status {status})")
+            logger.error(f"Coinsnap: webhook could not be registered ({_refusal(e)})")
             return False
 
     def execute_payment(self, request: HttpRequest, payment: OrderPayment):

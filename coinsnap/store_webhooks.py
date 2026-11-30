@@ -34,6 +34,10 @@ def save(store_id, secret, webhook_id):
     GlobalSettingsObject().settings.set(_key(store_id), json.dumps({"secret": secret, "webhook_id": webhook_id}))
 
 
+def forget(store_id):
+    GlobalSettingsObject().settings.delete(_key(store_id))
+
+
 def all_secrets():
     """(store id, secret) for every store this instance registered a webhook on."""
     from pretix.base.models import GlobalSettingsObject_SettingsStore

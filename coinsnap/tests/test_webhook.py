@@ -711,3 +711,76 @@ def test_refused_invoice_logs_the_reason_and_keeps_the_buyer_text(shop, monkeypa
     assert str(refused.value) == "The payment could not be started. Please try again later."
     assert "invoice creation failed for order DUMMY-ABCDE (status 403: Top up your prepaid balance to accept new payments.)" in caplog.text
     assert API_KEY not in caplog.text
+
+
+# --- No payment without a connected webhook -----------------------------------------------------------------------
+
+def start_payment(event, payment):
+    with scope(organizer=event.organizer):
+        return CoinsnapPayment(event).execute_payment(RequestFactory().get("/"), payment)
+
+
+@pytest.mark.django_db
+def test_no_payment_when_the_webhook_cannot_be_connected(db, monkeypatch, caplog):
+    from pretix.base.payment import PaymentException
+
+    caplog.set_level(logging.DEBUG)
+    event = make_event("nohook", STORE_A, None)
+    payment = make_payment(event, "ABCDE", {})
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (403, {"message": "This store has reached its webhook limit."}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with pytest.raises(PaymentException) as refused:
+        start_payment(event, payment)
+    assert str(refused.value) == "The payment could not be started. Please try again later."
+    assert not [url for method, url in fake.requests if url.endswith("/invoices")]
+    assert "payment for order NOHOOK-ABCDE not started: the webhook is not connected" in caplog.text
+
+
+@pytest.mark.django_db
+def test_payment_connects_the_webhook_first_when_none_is_stored(db, monkeypatch):
+    event = make_event("firsthook", STORE_A, None)
+    payment = make_payment(event, "ABCDE", {})
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (200, {"id": "x1", "checkoutLink": "https://pay.example/x1"}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    assert start_payment(event, payment) == "https://pay.example/x1"
+    assert [url.rsplit("/", 1)[1] for method, url in fake.requests if method == "POST"] == ["webhooks", "invoices"]
+    assert store_webhooks.get(STORE_A).get("secret")
+
+
+@pytest.mark.django_db
+def test_payment_with_a_stored_webhook_asks_nothing_about_webhooks(shop, monkeypatch):
+    # A site connected before this version: the stored webhook is enough, no extra API call per payment.
+    event, payment = shop
+    fake = FakeWebhookApi((500, {}), (200, {"id": "x2", "checkoutLink": "https://pay.example/x2"}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    assert start_payment(event, payment) == "https://pay.example/x2"
+    assert [(method, url.rsplit("/", 1)[1]) for method, url in fake.requests] == [("POST", "invoices")]
+
+
+@pytest.mark.django_db
+def test_a_webhook_the_api_no_longer_has_does_not_count_as_connected(db, monkeypatch):
+    event = make_event("stale", STORE_A, SECRET_A)
+    # The stored webhook is gone at the API (400 for its id, empty list) and a new one is refused.
+    fake = FakeWebhookApi((400, {"message": "No webhooks found."}), (403, {"message": "This store has reached its webhook limit."}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer):
+        provider = CoinsnapPayment(event)
+        assert provider.webhook_connected() is True
+        assert provider.register_coinsnap_webhook() is False
+        assert provider.webhook_connected() is False
+
+
+@pytest.mark.django_db
+def test_an_outage_keeps_the_stored_webhook(db, monkeypatch):
+    event = make_event("outage", STORE_A, SECRET_A)
+    fake = FakeWebhookApi((500, {}))
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    with scope(organizer=event.organizer):
+        provider = CoinsnapPayment(event)
+        assert provider.register_coinsnap_webhook() is False
+        assert provider.webhook_connected() is True

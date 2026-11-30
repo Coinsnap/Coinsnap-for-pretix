@@ -278,6 +278,11 @@ class CoinsnapPayment(BasePaymentProvider):
         # From the configured site URL, never from the request's Host header.
         return build_global_uri("plugins:coinsnap:coinsnap_webhook")
 
+    def webhook_connected(self):
+        """True when this store's webhook and its secret are stored. Stored state only, no API call."""
+        stored = store_webhooks.get(self.settings.get("store_id"))
+        return bool(stored.get("webhook_id") and stored.get("secret"))
+
     def register_coinsnap_webhook(self):
         """Makes sure this event's store has our webhook and we hold its secret (one per store, shared by its events)."""
         store_id, api_key = self.settings.get("store_id"), self.settings.get("api_key")
@@ -286,6 +291,7 @@ class CoinsnapPayment(BasePaymentProvider):
         headers = {"x-api-key": api_key, "Content-Type": "application/json"}
         base = f"{self.BASE_API_URL}/{store_id}/webhooks"
         url = self.webhook_url()
+        gone = False
         try:
             stored = store_webhooks.get(store_id)
             webhook_id = stored.get("webhook_id")
@@ -296,6 +302,7 @@ class CoinsnapPayment(BasePaymentProvider):
                 if response.status_code not in (400, 404):
                     # An outage is not a missing webhook; replacing it now would break a working secret.
                     return False
+                gone = True
 
             # Webhooks of ours whose secret we no longer hold (older versions kept one secret for all stores).
             existing = requests.get(base, headers=headers, timeout=15)
@@ -318,6 +325,9 @@ class CoinsnapPayment(BasePaymentProvider):
             return True
         except (requests.exceptions.RequestException, ValueError) as e:
             logger.error(f"Coinsnap: webhook could not be registered ({_refusal(e)})")
+            if gone:
+                # The API no longer has the stored webhook, so its record must not count as connected.
+                store_webhooks.forget(store_id)
             return False
 
     def execute_payment(self, request: HttpRequest, payment: OrderPayment):
@@ -333,6 +343,12 @@ class CoinsnapPayment(BasePaymentProvider):
             "presale:event.order",
             kwargs={"order": payment.order.code, "secret": payment.order.secret},
         )
+
+        # Without the webhook pretix is never told about the payment, so no invoice is created. A stored webhook is
+        # enough (no API call); with none stored, one attempt is made to connect it.
+        if not self.webhook_connected() and not self.register_coinsnap_webhook():
+            logger.error(f"Coinsnap: payment for order {payment.order.full_code} not started: the webhook is not connected")
+            raise PaymentException(_("The payment could not be started. Please try again later."))
 
         store_webhooks.upgraded_at()
         try:

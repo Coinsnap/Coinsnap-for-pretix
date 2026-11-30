@@ -140,6 +140,17 @@ def invoice_metadata(order, payment):
     return meta
 
 
+def _no_webhooks_yet(response):
+    """Coinsnap answers a store without webhooks with 400 {"message": "No webhooks found."}: an empty list, not an error."""
+    if response.status_code != 400:
+        return False
+    try:
+        answer = response.json()
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and answer.get("message") == "No webhooks found."
+
+
 class CoinsnapPayment(BasePaymentProvider):
     identifier = "coinsnap"
     verbose_name = _("Bitcoin-Lightning payment")
@@ -272,10 +283,11 @@ class CoinsnapPayment(BasePaymentProvider):
 
             # Webhooks of ours whose secret we no longer hold (older versions kept one secret for all stores).
             existing = requests.get(base, headers=headers, timeout=15)
-            existing.raise_for_status()
-            for hook in existing.json() or []:
-                if hook.get("url") == url and hook.get("id"):
-                    requests.delete(f"{base}/{hook['id']}", headers=headers, timeout=15)
+            if not _no_webhooks_yet(existing):
+                existing.raise_for_status()
+                for hook in existing.json() or []:
+                    if hook.get("url") == url and hook.get("id"):
+                        requests.delete(f"{base}/{hook['id']}", headers=headers, timeout=15)
 
             secret = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
             response = requests.post(

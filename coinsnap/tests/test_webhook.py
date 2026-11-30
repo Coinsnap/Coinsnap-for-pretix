@@ -598,3 +598,66 @@ def test_invoice_request_without_address_or_positions(shop, api):
     assert sent["orderId"] == m["orderId"] == "DUMMY-ABCDE" and m["orderNumber"] == "ABCDE"
     assert "customerName" not in m and "buyerAddress1" not in m and "lineItems" not in m
     assert m["itemDesc"] == "dummy"
+
+
+# --- Webhook registration against the answers of the real API ----------------------------------------------------
+
+class FakeWebhookApi:
+    """The webhook endpoints of app.coinsnap.io: one answer for the list, one for the creation."""
+
+    def __init__(self, listed, created=(200, {"id": "wh-new"})):
+        self.listed, self.created = listed, created
+        self.requests = []
+
+    @staticmethod
+    def _answer(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        return response
+
+    def get(self, url, headers=None, timeout=None, **kwargs):
+        self.requests.append(("GET", url))
+        return self._answer(*self.listed)
+
+    def post(self, url, json=None, headers=None, timeout=None, **kwargs):
+        self.requests.append(("POST", url))
+        return self._answer(*self.created)
+
+    def creations(self):
+        return [url for method, url in self.requests if method == "POST" and url.endswith("/webhooks")]
+
+
+def register_on_new_store(monkeypatch, listed, created=(200, {"id": "wh-new"})):
+    fake = FakeWebhookApi(listed, created)
+    monkeypatch.setattr("coinsnap.payment.requests.get", fake.get)
+    monkeypatch.setattr("coinsnap.payment.requests.post", fake.post)
+    event = make_event("newstore", STORE_A, None)
+    with scope(organizer=event.organizer):
+        return CoinsnapPayment(event).register_coinsnap_webhook(), fake
+
+
+@pytest.mark.django_db
+def test_new_store_without_webhooks_gets_its_webhook(db, monkeypatch):
+    # The real API answers the webhook list of a store without webhooks with 400, not with an empty list.
+    registered, fake = register_on_new_store(monkeypatch, (400, {"message": "No webhooks found."}))
+    assert registered is True
+    assert len(fake.creations()) == 1
+    stored = store_webhooks.get(STORE_A)
+    assert stored.get("webhook_id") == "wh-new" and len(stored.get("secret") or "") == 32
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("listed", [
+    (400, {"message": "Store ID is required."}),
+    (400, "Bad Request"),
+    (401, {"message": "Unauthorized"}),
+    (403, {"message": "Forbidden"}),
+    (429, {"message": "Too many requests"}),
+    (500, {"error": "An error occurred while trying to get webhooks."}),
+])
+def test_other_webhook_list_errors_register_nothing(db, monkeypatch, listed):
+    registered, fake = register_on_new_store(monkeypatch, listed)
+    assert registered is False
+    assert fake.creations() == []
+    assert store_webhooks.get(STORE_A) == {}

@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-01)
 
-- Fix: No payment starts without the store's webhook. Before, checkout went on when the webhook could not be registered, so a buyer could pay an invoice pretix never heard about. A stored webhook is enough (no extra API call per payment); a webhook the API no longer has does not count.
-- Fix: When Coinsnap refuses a webhook registration or an invoice, the log line now says why (HTTP status and the API's own reason), for example that the webhook URL is not reachable or the store's webhook limit is reached.
-- Fix: A Coinsnap store without any webhook can be connected. The API answers such a store's webhook list with an error (400 "No webhooks found."), which the plugin took for an outage, so the webhook was never registered and paid orders stayed unpaid in pretix.
-- Feature: Coinsnap invoices carry the order code, event, tickets (with attendees), fees, the invoice address and the buyer email, so the merchant sees in Coinsnap what was paid and by whom.
+- Fix: A new Coinsnap store (one with no webhook yet) can be connected. Before, the plugin took the payment server's answer for such a store for an outage, so the webhook was never registered and paid orders stayed unpaid in pretix.
+- Fix: No payment starts without the store's webhook. Before, checkout went on when the webhook could not be registered, so a buyer could pay an invoice pretix never heard about. Stores whose webhook is already connected are not affected.
+- Fix: When Coinsnap refuses a webhook registration or an invoice, the log now says why, for example that the webhook address is not reachable or the store's webhook limit is reached.
+- Feature: Coinsnap invoices carry the order code, event, tickets (with attendees), fees, the invoice address and the buyer email, so the organizer sees in Coinsnap what was paid and by whom.
 
 ## 0.2.0
 

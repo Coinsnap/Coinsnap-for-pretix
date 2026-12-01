@@ -6,7 +6,7 @@
 * Contributors: coinsnap
 * Tags: Lightning, Lightning Payment, SATS, Satoshi sats, bitcoin, Pretix, accept bitcoin, bitcoin plugin, bitcoin payment processor, bitcoin e-commerce, Lightning Network, cryptocurrency, lightning payment processor
 * Requires Python: 3.5
-* Stable tag: 0.9.0
+* Stable tag: 0.2.1
 * License: GPL2
 * License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -193,4 +193,12 @@ Every event has its own URL, user can choose needed options and order tickets ac
 
 ![QR code for payment](https://resources.coinsnap.org/products/pretix/images/screenshot-16.png)
 
+## Changelog ##
 
+### 0.2.1 :: 2026-12-01
+* Fix: A new Coinsnap store (one with no webhook yet) can be connected. Before, the plugin took the payment server's answer for such a store for an outage, so the webhook was never registered and paid orders stayed unpaid in pretix.
+* Fix: No payment starts without the store's webhook. Before, checkout went on when the webhook could not be registered, so a buyer could pay an invoice pretix never heard about. Stores whose webhook is already connected are not affected.
+* Fix: When Coinsnap refuses a webhook registration or an invoice, the log now says why, for example that the webhook address is not reachable or the store's webhook limit is reached.
+* Feature: Coinsnap invoices carry the order code, event, tickets (with attendees), fees, the invoice address and the buyer email, so the organizer sees in Coinsnap what was paid and by whom.
+
+Older versions: see [CHANGELOG.md](CHANGELOG.md).
